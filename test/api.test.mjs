@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
+import {DatabaseSync} from 'node:sqlite';
 import {rm,mkdir} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
@@ -40,6 +41,50 @@ test('account API: register/login, isolation, sync conflict, group choice sharin
   const messages=await api('/api/group/messages?groupId='+groupId,null,token);
   const message=messages.data.messages.find(x=>x.kind==='deck');assert.ok(message);
   const preview=await api('/api/group/deck?messageId='+message.id,null,token);assert.equal(preview.status,200);assert.equal(preview.data.cards[0].type,'multi');assert.deepEqual(preview.data.cards[0].answers,['A','C']);assert.equal(preview.data.cards[0].note,undefined);assert.ok(!JSON.stringify(preview.data).includes('synthetic-private-key'));
+  for (const [name, count, padding, minBytes] of [
+   ['大附件', 470, '屈光度'.repeat(80), 300000],
+   ['多题附件', 1201, '', 0],
+   ['跨行存储附件', 1401, '测题😀'.repeat(140), 2000000],
+  ]) {
+   const seed=minBytes ? cards[0] : {type:'single',def:'A.甲\nB.乙',options:[{label:'A',text:'甲'},{label:'B',text:'乙'}],answers:['A']};
+   const batch=Array.from({length:count},(_,i)=>({...seed,term:i+':'+padding,options:seed.options.map(o=>({...o,note:'private option'}))}));
+   const request={groupId,deck:{name,cards:batch}};
+   const bytes=Buffer.byteLength(JSON.stringify(request));
+   assert.ok(bytes>minBytes);
+   if (!minBytes) assert.ok(bytes<300000);
+   const sent=await api('/api/group/messages',request,token);
+   assert.equal(sent.status,200,JSON.stringify(sent.data));
+   const list=await api('/api/group/messages?groupId='+groupId,null,token);
+   const entry=list.data.messages.find(m=>m.deckName===name);
+   assert.equal(entry.deckCount,count);
+   assert.equal(entry.deck_payload,undefined);
+   const entryUrl='/api/group/deck?messageId='+entry.id;
+   assert.equal((await api(entryUrl,null,b.data.token)).status,403);
+   let receiver=token;
+   if (minBytes===2000000) {
+    assert.equal((await api('/api/group/join',{groupNo:group.data.group.groupNo},b.data.token)).status,200);
+    const settings=await api('/api/group/settings?groupId='+groupId,null,token);
+    assert.equal((await api('/api/group/request/respond',{requestId:settings.data.joinRequests[0].id,accept:true},token)).status,200);
+    receiver=b.data.token;
+   }
+   const imported=await api('/api/group/import',{messageId:entry.id},receiver);
+   assert.equal(imported.status,200);
+   assert.deepEqual(imported.data.cards.map(c=>c.term),batch.map(c=>c.term));
+   assert.deepEqual(imported.data.cards.at(-1).options,seed.options);
+   const opened=await api(entryUrl,null,receiver);
+   assert.deepEqual(opened,imported);
+   const countParts=()=>{
+    const db=new DatabaseSync(path.join(cache,'db.sqlite'),{readOnly:true});
+    try {return db.prepare('SELECT COUNT(*) AS n FROM chat_deck_parts WHERE message_id = ?').get(entry.id).n;}
+    finally {db.close();}
+   };
+   if (minBytes===2000000) assert.ok(countParts()>1);
+   const gone=await api('/api/group/file/delete',{messageId:entry.id},token);
+   assert.equal(gone.status,200);
+   assert.equal((await api(entryUrl,null,token)).status,404);
+   assert.equal(countParts(),0);
+   console.log('附件回归：'+name+' '+count+' 题 / '+bytes+' bytes，发送、预览、导入、权限、删除通过');
+  }
   const admin=await api('/api/auth/register',{email:'admin@example.test',password:'test-admin-password'});assert.equal(admin.status,201);
   assert.equal((await api('/api/admin/users/delete',{userId:b.data.user.id,email:'b@example.test'},admin.data.token)).status,200);
   assert.equal((await api('/api/auth/register',{email:'b@example.test',password:'attacker-password'})).status,403);

@@ -216,8 +216,10 @@
         current[key] = meta[2]; explanation = key === 'explanation'; last = ''; return;
       }
       if (explanation) { current.explanation += '\n' + line; return; }
-      var re = /(?:^|\s+)([A-E])(?:[.、．:：)）]\s*|\s+|(?=[\p{Script=Han}])|$)/gu, matches = Array.from(line.matchAll(re));
-      if (matches.length) {
+      var first = line.match(/^([A-E])(?:[.、:)]|(?=\s|\p{Script=Han}|$))/u);
+      if (first) {
+        // 同行选项必须有标点分隔，避免将单位 D 等正文误认成选项。
+        var matches = [first].concat(Array.from(line.matchAll(/\s+([A-E])[.、:)]/g)));
         matches.forEach(function(m,i) {
           var end = i + 1 < matches.length ? matches[i+1].index : line.length;
           current.options.push({label:m[1], text:line.slice(m.index + m[0].length,end).trim()});

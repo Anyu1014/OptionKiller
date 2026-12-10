@@ -12,9 +12,8 @@
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| Android | [`release/OptionKiller-1.2.apk`](release/OptionKiller-1.2.apk) | `minSdk 26`，与线上 API 通信 |
-| iOS | [`release/OptionKiller-1.2.ipa`](release/OptionKiller-1.2.ipa) | development 签名，只能装到描述文件登记的设备 |
-| 网页 | [`release/OptionKiller-1.2-web.zip`](release/OptionKiller-1.2-web.zip) | 纯静态包，解压即可用（不含云端账号） |
+| Android | [`OptionKiller-1.3.apk`](dist/OptionKiller-1.3.apk) | `minSdk 23`，与线上 API 通信 |
+| iOS | [`OptionKiller-1.3.ipa`](dist/OptionKiller-1.3.ipa) | development 签名，只能装到描述文件登记的设备 |
 
 线上版本：<https://optionkiller.pages.dev>
 
@@ -38,7 +37,7 @@
 
 **账号与协作（可选）**
 
-- 邮箱注册登录、个人云同步、冲突检测；群组题库分享（不分享私人笔记与答题记录）。
+- 邮箱注册登录、个人云同步、冲突检测；群组题库分享（不分享私人笔记与答题记录）。群分享不再卡 300 KB 或截断至 800 题；单次群消息请求仍有 16 MiB 保护上限。
 - AI 导入核对默认关闭；开启后会把原始文本与解析文本发给已配置的服务，可能产生费用，图片只传识别出的文本，核对结果需人工确认。
 - 自动解析设置即时保存到私有题库，生成结果与阅读位置随账号同步；API Key 会包含在私有云同步与私人备份中，未做应用层加密，群分享不包含这些配置。
 - 网络请求有超时、失败状态与恢复重试。
@@ -85,6 +84,8 @@ Node 24 自带 SQLite，不需要额外装依赖。真实账号与题库存在 `
 ./tool/run.sh clean         # 只清 .cache/
 ```
 
+原生打包先运行 `./tool/run.sh sync-native`。Android 在 `android/` 用工具箱 Gradle 运行 `:app:assembleRelease`，对齐后用原发布密钥签名；iOS 用工具箱 XcodeGen 读取 `ios/project.yml`，再用 Xcode 归档并导出。
+
 旧网页产物自动进 `build/history/<时间>/dist/`。`clean` 不动源码、依赖、持久数据和交付物。
 
 ## 目录
@@ -100,7 +101,7 @@ OptionKiller/
 │   ├── android/           # 原生壳（com.optionkiller.app）
 │   ├── ios/               # 原生壳（com.optionkiller.app）
 │   ├── test/              # 接口、导入、同步测试
-│   ├── release/           # 当前版本的 apk / ipa / 网页包
+│   ├── dist/              # 版本分支内的 APK / IPA 快照
 │   └── tool/run.sh        # 开发 / 测试 / 构建入口
 └── .cache/                # 截图、验证报告、临时脚本，可随时清空
 ```

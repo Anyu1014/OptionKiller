@@ -20,6 +20,7 @@ const SESSION_MS = SESSION_DAYS * 24 * 60 * 60 * 1000;
 // Workers WebCrypto 的 PBKDF2 上限为 100000 次
 const PBKDF2_ITERATIONS = 100000;
 const MAX_PAYLOAD_BYTES = 900000;
+const GROUP_UPLOAD_MAX_BYTES = 16 * 1024 * 1024;
 const MAX_MESSAGE = 2000;
 const ONLINE_WINDOW_MS = 90 * 1000;
 // 管理员注销账号后，云端数据保留 7 天；期间同邮箱可重新注册恢复。
@@ -161,6 +162,10 @@ async function ensureSchema(env) {
         body TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'text',
         deck_name TEXT NOT NULL DEFAULT '', deck_count INTEGER NOT NULL DEFAULT 0,
         deck_payload TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS chat_deck_parts (
+        message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+        part_index INTEGER NOT NULL, payload TEXT NOT NULL,
+        PRIMARY KEY (message_id, part_index))`,
       `CREATE TABLE IF NOT EXISTS chat_file_hides (
         user_id TEXT NOT NULL, message_id TEXT NOT NULL, created_at INTEGER NOT NULL,
         PRIMARY KEY (user_id, message_id))`,
@@ -225,11 +230,23 @@ async function requireUser(request, env) {
   return row;
 }
 
-async function readJson(request) {
+async function readJson(request, byteLimit) {
   const type = request.headers.get('content-type') || '';
   need(type.includes('application/json'), 415, '请求格式不正确');
-  const text = await request.text();
-  need(text.length <= MAX_PAYLOAD_BYTES + 4096, 413, '提交内容过大');
+  let text = '';
+  if (byteLimit && request.body) {
+    const decoder = new TextDecoder();
+    let bytes = 0;
+    for await (const chunk of request.body) {
+      bytes += chunk.byteLength;
+      need(bytes <= byteLimit, 413, '单次群消息请求不能超过 16 MiB');
+      text += decoder.decode(chunk, { stream: true });
+    }
+    text += decoder.decode();
+  } else {
+    text = await request.text();
+    need(text.length <= MAX_PAYLOAD_BYTES + 4096, 413, '提交内容过大');
+  }
   try {
     return JSON.parse(text);
   } catch {
@@ -613,8 +630,8 @@ async function handlePresence(request, env) {
 
 
 const GROUP_LIMIT = 120;
-const GROUP_DECK_MAX_BYTES = 300000;
-const GROUP_DECK_MAX_CARDS = 800;
+// Bounded UTF-16 slices fit under D1's 2 MB row limit, even for non-ASCII text.
+const GROUP_DECK_PART_LENGTH = 400000;
 const GROUP_NAME_MAX = 30;
 
 function groupName(value) {
@@ -914,7 +931,7 @@ async function handleGroupKick(request, env) {
   return json({ ok: true });
 }
 
-async function groupDeckPayload(raw) {
+function groupDeckPayload(raw) {
   const deck = raw && typeof raw === 'object' ? raw : null;
   need(deck, 400, '题库内容为空');
   const name = String(deck.name || '').trim().slice(0, 80) || '群组题库';
@@ -926,13 +943,14 @@ async function groupDeckPayload(raw) {
     const def = String(item.def || '').trim();
     if (!term || !def) continue;
     if (!['single','multi'].includes(item.type) || !Array.isArray(item.options) || !Array.isArray(item.answers)) continue;
-    if (item.options.length < 2 || item.options.length > 5 || item.answers.some(x => !item.options.some(o => o.label === x))) continue;
-    cards.push({term,def,type:item.type,options:item.options,answers:item.answers,explanation:String(item.explanation || ''),section:String(item.section || ''),difficulty:Number(item.difficulty)||3,source:String(item.source || ''),topic:String(item.topic || '')});
-    if (cards.length >= GROUP_DECK_MAX_CARDS) break;
+    if (item.options.length < 2 || item.options.length > 5 ||
+        !item.options.every((o, i) => o && o.label === 'ABCDE'[i] && typeof o.text === 'string') ||
+        item.answers.some(x => !item.options.some(o => o.label === x))) continue;
+    const options = item.options.map(({ label, text }) => ({ label, text }));
+    cards.push({term,def,type:item.type,options,answers:item.answers,explanation:String(item.explanation || ''),section:String(item.section || ''),difficulty:Number(item.difficulty)||3,source:String(item.source || ''),topic:String(item.topic || '')});
   }
   need(cards.length, 400, '题库里没有可分享的词条');
   const payload = JSON.stringify({ name, cards });
-  need(new TextEncoder().encode(payload).length <= GROUP_DECK_MAX_BYTES, 413, '题库太大，无法分享');
   return { name, cards, payload };
 }
 
@@ -943,7 +961,8 @@ async function handleGroupMessages(request, env) {
     need(groupId, 400, '缺少群组');
     await requireGroupMember(env, groupId, user.id);
     const rows = await env.DB.prepare(
-      `SELECT m.*, u.email FROM chat_messages m LEFT JOIN users u ON u.id = m.user_id
+      `SELECT m.id, m.group_id, m.user_id, m.body, m.kind, m.deck_name, m.deck_count, m.created_at, u.email
+       FROM chat_messages m LEFT JOIN users u ON u.id = m.user_id
        WHERE m.group_id = ? ORDER BY m.created_at DESC LIMIT ?`,
     ).bind(groupId, GROUP_LIMIT).all();
     // 只在真的有新消息时写一次，避免每次轮询都写库。
@@ -955,7 +974,7 @@ async function handleGroupMessages(request, env) {
     }
     return json({ messages: (rows.results || []).map((r) => chatMessageView(r, user.id)).reverse() });
   }
-  const data = await readJson(request);
+  const data = await readJson(request, GROUP_UPLOAD_MAX_BYTES);
   const groupId = String(data.groupId || '');
   need(groupId, 400, '缺少群组');
   await requireGroupMember(env, groupId, user.id);
@@ -965,14 +984,30 @@ async function handleGroupMessages(request, env) {
   let deckCount = 0;
   let deckPayload = '';
   if (data.deck) {
-    const share = await groupDeckPayload(data.deck);
+    const share = groupDeckPayload(data.deck);
     kind = 'deck'; deckName = share.name; deckCount = share.cards.length; deckPayload = share.payload;
   }
   need(text || kind === 'deck', 400, '写点什么，或选一个题库');
-  await env.DB.prepare(
+  const messageId = randomToken(12);
+  const split = deckPayload.length > GROUP_DECK_PART_LENGTH;
+  const message = env.DB.prepare(
     `INSERT INTO chat_messages (id, group_id, user_id, body, kind, deck_name, deck_count, deck_payload, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(randomToken(12), groupId, user.id, text, kind, deckName, deckCount, deckPayload, Date.now()).run();
+  ).bind(messageId, groupId, user.id, text, kind, deckName, deckCount, split ? '' : deckPayload, Date.now());
+  if (split) {
+    const statements = [message];
+    for (let start = 0; start < deckPayload.length;) {
+      let end = Math.min(start + GROUP_DECK_PART_LENGTH, deckPayload.length);
+      const last = deckPayload.charCodeAt(end - 1);
+      if (last >= 0xD800 && last <= 0xDBFF) end--;
+      statements.push(env.DB.prepare('INSERT INTO chat_deck_parts (message_id, part_index, payload) VALUES (?, ?, ?)')
+        .bind(messageId, statements.length - 1, deckPayload.slice(start, end)));
+      start = end;
+    }
+    await env.DB.batch(statements);
+  } else {
+    await message.run();
+  }
   return json({ ok: true });
 }
 
@@ -983,8 +1018,14 @@ async function loadGroupDeck(env, messageId, userId) {
   ).bind(messageId).first();
   need(row, 404, '这条群组消息里没有题库');
   await requireGroupMember(env, row.group_id, userId);
+  let payload = row.deck_payload;
+  if (!payload) {
+    const parts = await env.DB.prepare('SELECT payload FROM chat_deck_parts WHERE message_id = ? ORDER BY part_index')
+      .bind(messageId).all();
+    payload = parts.results.map((part) => part.payload).join('');
+  }
   let deck = null;
-  try { deck = JSON.parse(row.deck_payload); } catch { deck = null; }
+  try { deck = JSON.parse(payload); } catch { deck = null; }
   need(deck && Array.isArray(deck.cards) && deck.cards.length, 404, '题库内容已损坏');
   return { deckName: row.deck_name || deck.name || '群组题库', cards: deck.cards };
 }

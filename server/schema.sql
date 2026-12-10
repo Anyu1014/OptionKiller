@@ -108,6 +108,13 @@ CREATE TABLE IF NOT EXISTS chat_file_hides (
   PRIMARY KEY (user_id, message_id)
 );
 
+CREATE TABLE IF NOT EXISTS chat_deck_parts (
+  message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+  part_index INTEGER NOT NULL,
+  payload TEXT NOT NULL,
+  PRIMARY KEY (message_id, part_index)
+);
+
 CREATE INDEX IF NOT EXISTS idx_chat_messages_time ON chat_messages(group_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_chat_members_user ON chat_members(user_id);
 CREATE INDEX IF NOT EXISTS idx_chat_invites_user ON chat_invites(invitee_id, status);

@@ -43,8 +43,10 @@ const server=createServer(async(req,res)=>{
   liveClients.add(res);req.on('close',()=>liveClients.delete(res));return;
  }
  try{
-  let chunks=[],length=0;for await(const chunk of req){length+=chunk.length;if(length>1000000){res.writeHead(413);res.end('Payload too large');return;}chunks.push(chunk);}
-  const request=new Request('http://127.0.0.1:'+port+req.url,{method:req.method,headers:req.headers,...(!['GET','HEAD'].includes(req.method)?{body:Buffer.concat(chunks)}:{})});
+  const groupUpload=req.method==='POST' && req.url.split('?',1)[0]==='/api/group/messages';
+  let chunks=[],length=0;
+  if(!groupUpload) for await(const chunk of req){length+=chunk.length;if(length>1000000){res.writeHead(413);res.end('Payload too large');return;}chunks.push(chunk);}
+  const request=new Request('http://127.0.0.1:'+port+req.url,{method:req.method,headers:req.headers,...(groupUpload?{body:req,duplex:'half'}:!['GET','HEAD'].includes(req.method)?{body:Buffer.concat(chunks)}:{})});
   const response=await worker.fetch(request,{DB,ASSETS,ADMIN_EMAILS:process.env.OK_ADMIN_EMAILS||''},{waitUntil(p){p.catch(console.error);}});
   res.writeHead(response.status,Object.fromEntries(response.headers));res.end(Buffer.from(await response.arrayBuffer()));
  }catch(e){console.error(e.message);res.writeHead(500);res.end('Internal server error');}
